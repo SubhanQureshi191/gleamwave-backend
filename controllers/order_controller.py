@@ -10,16 +10,51 @@ import json
 import os
 
 
+# ═══════════════════════════════════════════════════════════════
+# ─── PROMO CODE CONFIG ───
+# ═══════════════════════════════════════════════════════════════
+PROMO_CODES = {
+    "AK10": {
+        "type": "percent",
+        "value": 10,
+        "min_cart": 500,
+        "max_discount": None,   # agar cap chahiye to yahan number daalein
+    }
+}
+
+
+def validate_promo(code, subtotal):
+    """
+    Returns (discount_amount, error_message).
+    error_message None hoga agar code valid hai.
+    """
+    if not code:
+        return 0, None
+
+    code = code.strip().upper()
+    promo = PROMO_CODES.get(code)
+
+    if not promo:
+        return 0, "Invalid promo code"
+
+    if subtotal < promo["min_cart"]:
+        return 0, f"This code requires a minimum cart of Rs. {promo['min_cart']}"
+
+    if promo["type"] == "percent":
+        discount = subtotal * promo["value"] / 100
+    else:
+        discount = promo["value"]
+
+    if promo["max_discount"]:
+        discount = min(discount, promo["max_discount"])
+
+    return round(discount, 2), None
+
+
 class OrderController:
 
     @staticmethod
     def upload_advance_screenshot():
-        """
-        Upload a customer's advance-payment screenshot BEFORE the order is
-        created. Used by both guest and logged-in checkout — no auth
-        required, since guests must be able to use this too.
-        Returns the public URL to attach to the order on submission.
-        """
         try:
             if "screenshot" not in request.files:
                 return jsonify({"error": "No screenshot file provided"}), 400
@@ -29,7 +64,6 @@ class OrderController:
                 return jsonify({"error": "No screenshot file provided"}), 400
 
             product_id = request.form.get("product_id", "unknown")
-            # unique-ish identifier so screenshots never overwrite each other
             unique_marker = int(time.time() * 1000)
             url = upload_image(file, f"advance-{product_id}", unique_marker)
 
@@ -42,7 +76,6 @@ class OrderController:
 
     @staticmethod
     def create_order(user_id):
-        """Create a new order from user's cart - AUTO CONFIRMED"""
         data = request.get_json()
         items = CartItem.query.filter_by(user_id=user_id).all()
 
@@ -53,8 +86,6 @@ class OrderController:
         if not user:
             return jsonify({"error": "User not found"}), 404
 
-        # ─── VALIDATE ADVANCE PAYMENT SCREENSHOTS (before any mutation) ───
-        # Frontend sends: { "advance_screenshots": { "<cart_item_id>": ["<url>", ...] } }
         advance_screenshots = data.get("advance_screenshots", {}) or {}
         for item in items:
             if item.product and item.product.requires_advance:
@@ -65,12 +96,16 @@ class OrderController:
                     }), 400
 
         subtotal = sum(item.product.price * item.quantity for item in items if item.product)
-        delivery_charges = data.get("delivery_charges", 300)
-        total = subtotal + delivery_charges
 
-        # If any cart item requires advance payment, the order is held for
-        # manual admin approval instead of auto-confirming. The confirmation
-        # email is sent later, only once the admin approves it.
+        # ─── PROMO CODE ───
+        promo_code = (data.get("promo_code") or "").strip().upper()
+        discount_amount, promo_error = validate_promo(promo_code, subtotal)
+        if promo_error:
+            return jsonify({"error": promo_error}), 400
+
+        delivery_charges = data.get("delivery_charges", 300)
+        total = subtotal - discount_amount + delivery_charges
+
         needs_admin_approval = any(item.product and item.product.requires_advance for item in items)
 
         order = Order(
@@ -78,6 +113,8 @@ class OrderController:
             total_amount=round(total, 2),
             subtotal=round(subtotal, 2),
             delivery_charges=round(delivery_charges, 2),
+            promo_code=promo_code or None,
+            discount_amount=discount_amount,
             status="pending" if needs_admin_approval else "confirmed",
             shipping_name=data.get("shipping_name"),
             shipping_phone=data.get("shipping_phone"),
@@ -97,7 +134,6 @@ class OrderController:
 
             color_name = None
 
-            # ─── If a color was chosen, check & decrement THAT color's stock ───
             if item.variant_id:
                 variant = ProductVariant.query.get(item.variant_id)
                 if not variant:
@@ -119,12 +155,10 @@ class OrderController:
                         "error": f"Insufficient stock for {product.name}. Available: {product.stock}, Required: {item.quantity}"
                     }), 400
 
-            # ─── ADVANCE PAYMENT (snapshot at order time) ───
             item_requires_advance = bool(item.product.requires_advance)
             item_advance_amount = item.product.advance_amount if item_requires_advance else None
             item_advance_urls = advance_screenshots.get(str(item.id)) if item_requires_advance else None
 
-            # ─── SAVE COST PRICE + COLOR IN ORDER ITEM ───
             order_item = OrderItem(
                 order_id=order.id,
                 product_id=item.product_id,
@@ -156,13 +190,8 @@ class OrderController:
         invoice_path = None
 
         if needs_admin_approval:
-            # ─── HELD FOR ADMIN APPROVAL ───
-            # No invoice, no confirmation email yet — these happen once an
-            # admin reviews the advance-payment screenshot(s) and approves
-            # the order (see update_status()).
             print(f"Order #{order.id} held pending admin approval (advance payment items)")
         else:
-            # ─── GENERATE INVOICE ───
             try:
                 invoice_path = InvoiceGenerator.generate_invoice(order, order_items_data, user)
                 print(f"Invoice generated: {invoice_path}")
@@ -170,7 +199,6 @@ class OrderController:
                 print(f"Invoice generation error: {e}")
                 print(traceback.format_exc())
 
-            # ─── SEND ORDER CONFIRMATION EMAIL ───
             try:
                 email_data = {
                     "email": user.email,
@@ -179,6 +207,8 @@ class OrderController:
                     "status": "confirmed",
                     "subtotal": subtotal,
                     "delivery_charges": delivery_charges,
+                    "discount_amount": discount_amount,
+                    "promo_code": promo_code,
                     "total": total,
                     "items": order_items_data,
                     "payment_method": order.payment_method,
@@ -214,7 +244,6 @@ class OrderController:
                 print(f"Failed to queue email: {e}")
                 print(traceback.format_exc())
 
-        # ─── NOTIFY ADMIN OF NEW ORDER (always, regardless of approval status) ───
         try:
             admin_notify_data = {
                 "order_id": order.id,
@@ -247,18 +276,14 @@ class OrderController:
 
         return jsonify(order_dict), 201
 
-    # ─── GET SINGLE ORDER FOR USER (Profile Page) ───
     @staticmethod
     def get_order_by_id_user(user_id, order_id):
-        """Get a specific order by ID for a user"""
         try:
             order = Order.query.filter_by(id=order_id, user_id=user_id).first()
             if not order:
                 return jsonify({"error": "Order not found"}), 404
 
             order_dict = order.to_dict()
-
-            # Get order items
             order_items = OrderItem.query.filter_by(order_id=order_id).all()
             order_dict['items'] = [item.to_dict() for item in order_items]
 
@@ -269,10 +294,8 @@ class OrderController:
             print(traceback.format_exc())
             return jsonify({"error": str(e)}), 500
 
-    # ─── GET SINGLE ORDER FOR ADMIN ───
     @staticmethod
     def get_order_by_id(order_id):
-        """Get a specific order by ID with full details (Admin only)"""
         try:
             order = Order.query.get(order_id)
             if not order:
@@ -280,18 +303,15 @@ class OrderController:
 
             order_dict = order.to_dict()
 
-            # Add user email
             if order.user_id:
                 user = User.query.get(order.user_id)
                 if user:
                     order_dict['user_email'] = user.email
 
-            # Get order items with product details
             order_items = OrderItem.query.filter_by(order_id=order_id).all()
             order_dict['items'] = []
             for item in order_items:
                 item_dict = item.to_dict()
-                # Add product_id for frontend
                 item_dict['product_id'] = item.product_id
                 order_dict['items'].append(item_dict)
 
@@ -304,18 +324,14 @@ class OrderController:
 
     @staticmethod
     def download_invoice(order_id):
-        """Download invoice PDF for an order"""
         try:
-            # Check if order exists
             order = Order.query.get(order_id)
             if not order:
                 return jsonify({"error": "Order not found"}), 404
 
-            # Find invoice file
             invoice_path = InvoiceGenerator.get_invoice_path(order_id)
 
             if not invoice_path:
-                # Generate invoice if not exists
                 user = User.query.get(order.user_id)
                 order_items = OrderItem.query.filter_by(order_id=order_id).all()
                 order_items_data = [{
@@ -362,9 +378,6 @@ class OrderController:
 
     @staticmethod
     def update_status(order_id):
-        from models import Order, OrderItem, Product, ProductVariant, User
-        from controllers.email_controller import EmailController
-
         order = Order.query.get(order_id)
         if not order:
             return jsonify({"error": "Order not found"}), 404
@@ -373,7 +386,6 @@ class OrderController:
         new_status = data.get("status")
         old_status = order.status
 
-        # Get user email (works for both logged-in users and guest orders)
         user_email = None
         if order.user_id:
             user = User.query.get(order.user_id)
@@ -384,7 +396,6 @@ class OrderController:
 
         order_items = OrderItem.query.filter_by(order_id=order_id).all()
 
-        # If order is being cancelled - restore stock (to the right color, if any)
         if new_status == "cancelled" and old_status != "cancelled":
             try:
                 for item in order_items:
@@ -398,7 +409,6 @@ class OrderController:
                             product.stock += item.quantity
                 db.session.commit()
 
-                # Send cancellation email
                 if user_email:
                     try:
                         email_data = {
@@ -407,6 +417,8 @@ class OrderController:
                             "order_id": order.id,
                             "subtotal": order.subtotal,
                             "delivery_charges": order.delivery_charges,
+                            "discount_amount": order.discount_amount or 0,
+                            "promo_code": order.promo_code,
                             "total": order.total_amount,
                             "payment_method": order.payment_method,
                             "extra_note": order.extra_note or "",
@@ -430,10 +442,6 @@ class OrderController:
                 db.session.rollback()
                 return jsonify({"error": str(e)}), 500
 
-        # If order is being approved from "pending" (this is the advance-payment
-        # approval step) — this is the FIRST time this order gets its real
-        # confirmation email + invoice, since both were deliberately skipped
-        # when the order was created.
         elif new_status == "confirmed" and old_status == "pending":
             try:
                 order_items_data = [{
@@ -475,6 +483,8 @@ class OrderController:
                         "status": "confirmed",
                         "subtotal": order.subtotal,
                         "delivery_charges": order.delivery_charges,
+                        "discount_amount": order.discount_amount or 0,
+                        "promo_code": order.promo_code,
                         "total": order.total_amount,
                         "items": order_items_data,
                         "payment_method": order.payment_method,
@@ -496,7 +506,6 @@ class OrderController:
                 print(f"Approval email/invoice error: {e}")
                 print(traceback.format_exc())
 
-        # If order is being shipped or delivered - send notification
         elif new_status in ["shipped", "delivered"] and old_status != new_status:
             try:
                 if user_email:
@@ -506,6 +515,8 @@ class OrderController:
                         "order_id": order.id,
                         "subtotal": order.subtotal,
                         "delivery_charges": order.delivery_charges,
+                        "discount_amount": order.discount_amount or 0,
+                        "promo_code": order.promo_code,
                         "total": order.total_amount,
                         "payment_method": order.payment_method,
                         "extra_note": order.extra_note or "",
@@ -528,7 +539,6 @@ class OrderController:
         order.status = new_status
         db.session.commit()
 
-        # ─── GENERATE INVOICE ON STATUS CHANGE ───
         if new_status in ["shipped", "delivered"]:
             try:
                 user = User.query.get(order.user_id)
@@ -542,13 +552,11 @@ class OrderController:
                     "advance_amount": item.advance_amount,
                 } for item in order_items]
 
-                # Generate/update invoice with new status
                 InvoiceGenerator.generate_invoice(order, order_items_data, user)
                 print(f"Invoice updated with status: {new_status}")
             except Exception as e:
                 print(f"Invoice generation error on status change: {e}")
 
-        # Return updated order with email
         order_dict = order.to_dict()
         order_dict['user_email'] = user_email
 
@@ -556,22 +564,19 @@ class OrderController:
 
     @staticmethod
     def create_guest_order():
-        """Create a new order for GUEST (no login required)"""
         data = request.get_json()
 
-        # ─── VALIDATE REQUIRED FIELDS ───
         required_fields = ['shipping_name', 'shipping_phone', 'shipping_address', 'guest_email', 'items']
         for field in required_fields:
             if not data.get(field):
                 return jsonify({"error": f"{field} is required"}), 400
 
         guest_email = data.get("guest_email")
-        items = data.get("items", [])  # ← Items from localStorage cart
+        items = data.get("items", [])
 
         if not items:
             return jsonify({"error": "Cart is empty"}), 400
 
-        # ─── CALCULATE TOTALS ───
         subtotal = 0
         order_items_data = []
         variant_updates = []
@@ -586,13 +591,11 @@ class OrderController:
             variant_id = item.get("variant_id")
             color_name = None
 
-            # ─── VALIDATE ADVANCE PAYMENT SCREENSHOTS (before any mutation) ───
             if product.requires_advance and not (item.get("advance_screenshot_urls") or []):
                 return jsonify({
                     "error": f"At least one advance payment screenshot is required for \"{product.name}\" before placing this order."
                 }), 400
 
-            # ─── If a color was chosen, check stock on THAT color ───
             if variant_id:
                 variant = ProductVariant.query.filter_by(id=variant_id, product_id=product.id).first()
                 if not variant:
@@ -604,7 +607,6 @@ class OrderController:
                 color_name = variant.color_name
                 variant_updates.append({"variant": variant, "quantity": quantity})
             else:
-                # Check stock
                 if product.stock < quantity:
                     return jsonify({
                         "error": f"Insufficient stock for {product.name}. Available: {product.stock}, Required: {quantity}"
@@ -628,22 +630,26 @@ class OrderController:
                 "advance_screenshot_urls": (item.get("advance_screenshot_urls") or []) if product.requires_advance else [],
             })
 
-        delivery_charges = data.get("delivery_charges", 300)
-        total = subtotal + delivery_charges
+        # ─── PROMO CODE ───
+        promo_code = (data.get("promo_code") or "").strip().upper()
+        discount_amount, promo_error = validate_promo(promo_code, subtotal)
+        if promo_error:
+            return jsonify({"error": promo_error}), 400
 
-        # If any item requires advance payment, hold this order for manual
-        # admin approval instead of auto-confirming (see note near the
-        # bottom of this function).
+        delivery_charges = data.get("delivery_charges", 300)
+        total = subtotal - discount_amount + delivery_charges
+
         needs_admin_approval = any(i.get("advance_required") for i in order_items_data)
 
-        # ─── CREATE ORDER ───
         order = Order(
-            user_id=None,  # ← Guest order
-            guest_email=guest_email,  # ← Guest email
-            is_guest_order=True,  # ← Mark as guest
+            user_id=None,
+            guest_email=guest_email,
+            is_guest_order=True,
             total_amount=round(total, 2),
             subtotal=round(subtotal, 2),
             delivery_charges=round(delivery_charges, 2),
+            promo_code=promo_code or None,
+            discount_amount=discount_amount,
             status="pending" if needs_admin_approval else "confirmed",
             shipping_name=data.get("shipping_name"),
             shipping_phone=data.get("shipping_phone"),
@@ -655,7 +661,6 @@ class OrderController:
         db.session.add(order)
         db.session.flush()
 
-        # ─── CREATE ORDER ITEMS ───
         for item_data in order_items_data:
             order_item = OrderItem(
                 order_id=order.id,
@@ -672,7 +677,6 @@ class OrderController:
             )
             db.session.add(order_item)
 
-        # ─── UPDATE STOCK (variant-specific where applicable) ───
         for update in variant_updates:
             update["variant"].stock -= update["quantity"]
         for update in product_updates:
@@ -683,15 +687,9 @@ class OrderController:
         invoice_path = None
 
         if needs_admin_approval:
-            # ─── HELD FOR ADMIN APPROVAL ───
-            # No invoice, no confirmation email yet — sent later once an
-            # admin reviews the advance-payment screenshot(s) and approves
-            # the order (see update_status()).
             print(f"Guest order #{order.id} held pending admin approval (advance payment items)")
         else:
-            # ─── GENERATE INVOICE ───
             try:
-                # Create a temporary user-like object for invoice
                 class GuestUser:
                     def __init__(self, email, name, phone):
                         self.email = email
@@ -710,7 +708,6 @@ class OrderController:
                 print(f"Guest invoice generation error: {e}")
                 print(traceback.format_exc())
 
-            # ─── SEND ORDER CONFIRMATION EMAIL ───
             try:
                 email_data = {
                     "email": guest_email,
@@ -719,6 +716,8 @@ class OrderController:
                     "status": "confirmed",
                     "subtotal": subtotal,
                     "delivery_charges": delivery_charges,
+                    "discount_amount": discount_amount,
+                    "promo_code": promo_code,
                     "total": total,
                     "items": order_items_data,
                     "payment_method": order.payment_method,
@@ -754,7 +753,6 @@ class OrderController:
                 print(f"Failed to queue email: {e}")
                 print(traceback.format_exc())
 
-        # ─── NOTIFY ADMIN OF NEW ORDER (always, regardless of approval status) ───
         try:
             admin_notify_data = {
                 "order_id": order.id,
@@ -779,7 +777,6 @@ class OrderController:
         except Exception as e:
             print(f"Failed to queue admin notification: {e}")
 
-        # ─── RETURN ORDER ───
         order_dict = order.to_dict()
         order_dict['items'] = order_items_data
         order_dict['invoice_path'] = invoice_path
@@ -789,7 +786,6 @@ class OrderController:
 
     @staticmethod
     def get_guest_order(order_id, guest_email):
-        """Get a guest order by ID + email verification"""
         try:
             order = Order.query.filter_by(
                 id=order_id,

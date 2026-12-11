@@ -129,7 +129,7 @@ class InvoiceGenerator:
 
         # ─── HEADER ────────────────────────────────────────────────
         story.append(Paragraph("gleamwave", title_style))
-        story.append(Paragraph("✨ Premium Resin Artistry", subtitle_style))
+        story.append(Paragraph("Premium Resin Artistry", subtitle_style))
 
         # Divider
         story.append(Spacer(1, 0.05 * inch))
@@ -199,11 +199,8 @@ class InvoiceGenerator:
 
         # ─── SHIPPING ADDRESS ──────────────────────────────────────
         if order.shipping_address:
-            # Fix: Replace newlines with <br/> properly
             shipping_addr = order.shipping_address
-            # Replace actual newline characters with <br/>
             shipping_addr = shipping_addr.replace('\n', '<br/>')
-            # Also handle \r\n
             shipping_addr = shipping_addr.replace('\r\n', '<br/>')
             shipping_addr = shipping_addr.replace('\r', '<br/>')
 
@@ -253,12 +250,10 @@ class InvoiceGenerator:
             item_total = item['price'] * item['quantity']
             total_amount += item_total
 
-            # Truncate product name if too long
             product_name = item['product_name']
             if len(product_name) > 25:
                 product_name = product_name[:22] + "..."
 
-            # ─── ADVANCE PAYMENT (if this item required one) ───
             item_advance_required = item.get('advance_required')
             item_advance_amount = item.get('advance_amount')
             product_name_html = product_name
@@ -278,7 +273,6 @@ class InvoiceGenerator:
                 Paragraph(f"Rs.{item_total:,.0f}", normal_style)
             ])
 
-        # Create table with proper column widths
         items_table = Table(table_data, colWidths=[0.3 * inch, 2.5 * inch, 0.4 * inch, 0.9 * inch, 0.9 * inch])
         items_table.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#6F4E37')),
@@ -297,15 +291,30 @@ class InvoiceGenerator:
 
         # ─── TOTALS ──────────────────────────────────────────────
         delivery_charges = order.delivery_charges or 300
-        grand_total = total_amount + delivery_charges
+        discount_amount = order.discount_amount or 0
+        promo_code = order.promo_code
 
-        # Build rows dynamically so the "advance paid" / "balance due" rows
-        # only appear when relevant, and the grand-total styling always
+        # Grand total: prefer the order's stored total (already discount-adjusted),
+        # otherwise compute it explicitly.
+        if order.total_amount:
+            grand_total = order.total_amount
+        else:
+            grand_total = total_amount - discount_amount + delivery_charges
+
+        # Build rows dynamically so the "discount" / "advance paid" / "balance due"
+        # rows only appear when relevant, and the grand-total styling always
         # lands on the right row regardless of how many rows precede it.
         totals_data = [
             ["Subtotal:", f"Rs. {total_amount:,.0f}"],
-            ["Delivery:", f"Rs. {delivery_charges:,.0f}"],
         ]
+
+        discount_row_index = None
+        if discount_amount > 0:
+            discount_label = f"Discount ({promo_code}):" if promo_code else "Discount:"
+            discount_row_index = len(totals_data)
+            totals_data.append([discount_label, f"- Rs. {discount_amount:,.0f}"])
+
+        totals_data.append(["Delivery:", f"Rs. {delivery_charges:,.0f}"])
         grand_total_row_index = len(totals_data)
         totals_data.append(["GRAND TOTAL:", f"Rs. {grand_total:,.0f}"])
 
@@ -330,6 +339,12 @@ class InvoiceGenerator:
             ('FONTNAME', (0, grand_total_row_index), (-1, grand_total_row_index), 'Helvetica-Bold'),
         ]
 
+        if discount_row_index is not None:
+            totals_table_style.extend([
+                ('TEXTCOLOR', (0, discount_row_index), (-1, discount_row_index), colors.HexColor('#059669')),
+                ('FONTNAME', (0, discount_row_index), (-1, discount_row_index), 'Helvetica-Bold'),
+            ])
+
         if balance_due_row_index is not None:
             advance_row_index = balance_due_row_index - 1
             totals_table_style.extend([
@@ -343,7 +358,6 @@ class InvoiceGenerator:
         totals_table = Table(totals_data, colWidths=[1.8 * inch, 1.8 * inch])
         totals_table.setStyle(TableStyle(totals_table_style))
 
-        # Right align the totals table
         totals_container = Table([[totals_table]], colWidths=[5.0 * inch])
         totals_container.setStyle(TableStyle([
             ('ALIGN', (0, 0), (-1, -1), 'RIGHT'),
@@ -358,7 +372,7 @@ class InvoiceGenerator:
 
         footer_text = """
         <font size="6" color="#A08070">
-        Thank you! ✨ Made with Love in Pakistan
+        Thank you! Made with Love in Pakistan
         </font>
         """
         story.append(Paragraph(footer_text, normal_style))
@@ -366,16 +380,15 @@ class InvoiceGenerator:
         # ─── BUILD PDF ───────────────────────────────────────────
         try:
             doc.build(story)
-            print(f"✅ Invoice generated (Half Page): {filepath}")
+            print(f"Invoice generated (Half Page): {filepath}")
             return filepath
         except Exception as e:
-            print(f"❌ Error building PDF: {e}")
-            # Try building with less content if it fails
+            print(f"Error building PDF: {e}")
             try:
                 doc.build(story[:-2])
                 return filepath
             except Exception as e2:
-                print(f"❌ Even simpler build failed: {e2}")
+                print(f"Even simpler build failed: {e2}")
                 return None
 
     @staticmethod
@@ -388,7 +401,7 @@ class InvoiceGenerator:
         files = glob.glob(os.path.join(InvoiceGenerator.INVOICE_DIR, pattern))
 
         if files:
-            return sorted(files)[-1]  # Return latest
+            return sorted(files)[-1]
         return None
 
     @staticmethod

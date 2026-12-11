@@ -103,13 +103,14 @@ class EmailController:
         Returns: (success, message) tuple - for background thread use
         """
         try:
-            # Extract order data
             email = data.get("email")
             name = data.get("name", "Customer")
             order_id = data.get("order_id")
             status = data.get("status", "confirmed")
             subtotal = data.get("subtotal", 0)
             delivery_charges = data.get("delivery_charges", 300)
+            discount_amount = data.get("discount_amount", 0)
+            promo_code = data.get("promo_code")
             total = data.get("total", 0)
             items = data.get("items", [])
             payment_method = data.get("payment_method", "cod")
@@ -117,7 +118,6 @@ class EmailController:
             shipping_address = data.get("shipping_address", {})
             order_date = data.get("order_date", "")
 
-            # Validate email
             if not email or email == "customer@example.com":
                 print(f"Warning: Invalid email address: {email}")
                 return False, "Invalid email address"
@@ -125,7 +125,6 @@ class EmailController:
             print(f"Sending confirmation email to: {email}")
             print(f"Order: #{order_id}")
 
-            # Build items HTML
             items_html = ""
             for item in items:
                 product_name = item.get("product_name", item.get("product", {}).get("name", "Product"))
@@ -150,7 +149,6 @@ class EmailController:
                     </tr>
                     """
 
-            # Build shipping address HTML
             shipping_html = ""
             if shipping_address:
                 shipping_html = f"""
@@ -178,6 +176,8 @@ class EmailController:
                 status=status,
                 subtotal=subtotal,
                 delivery_charges=delivery_charges,
+                discount_amount=discount_amount,
+                promo_code=promo_code,
                 total=total,
                 items_html=items_html,
                 shipping_html=shipping_html,
@@ -215,12 +215,13 @@ class EmailController:
             status = data.get("status", "confirmed")
             subtotal = data.get("subtotal", 0)
             delivery_charges = data.get("delivery_charges", 300)
+            discount_amount = data.get("discount_amount", 0)
+            promo_code = data.get("promo_code")
             total = data.get("total", 0)
             items = data.get("items", [])
             payment_method = data.get("payment_method", "cod")
             extra_note = data.get("extra_note", "")
 
-            # Validate email
             if not email or email == "customer@example.com":
                 print(f"Warning: Invalid email address: {email}")
                 return False, "Invalid email address"
@@ -228,7 +229,6 @@ class EmailController:
             print(f"Sending status email to: {email}")
             print(f"Order: #{order_id}, Status: {status}")
 
-            # Status messages without emojis
             status_messages = {
                 "pending": "Your order is pending confirmation.",
                 "confirmed": "Your order has been confirmed! We are now crafting your beautiful piece.",
@@ -239,7 +239,6 @@ class EmailController:
 
             message = status_messages.get(status, "Your order status has been updated.")
 
-            # Build items HTML
             items_html = ""
             for item in items:
                 product_name = item.get("product_name", item.get("product", {}).get("name", "Product"))
@@ -276,6 +275,8 @@ class EmailController:
                 status=status,
                 subtotal=subtotal,
                 delivery_charges=delivery_charges,
+                discount_amount=discount_amount,
+                promo_code=promo_code,
                 total=total,
                 items_html=items_html,
                 shipping_html="",
@@ -377,12 +378,10 @@ class EmailController:
             print(traceback.format_exc())
             return jsonify({"error": str(e)}), 500
 
-    # ─── Helper Methods (Static) ───
-
     @staticmethod
-    def _build_email_body(name, order_id, status, subtotal, delivery_charges, total,
-                          items_html, shipping_html, payment_method, extra_note,
-                          order_date, is_confirmation=True, status_message="",
+    def _build_email_body(name, order_id, status, subtotal, delivery_charges, discount_amount,
+                          promo_code, total, items_html, shipping_html, payment_method,
+                          extra_note, order_date, is_confirmation=True, status_message="",
                           total_advance_paid=0):
         """Build the email HTML body without emojis"""
 
@@ -464,6 +463,16 @@ class EmailController:
                                         Rs. {subtotal:,.0f}
                                     </td>
                                 </tr>
+                                {f'''
+                                <tr>
+                                    <td colspan="3" style="padding: 6px 12px; text-align: right; color: #059669; font-weight: 600;">
+                                        Discount{f" ({promo_code})" if promo_code else ""}
+                                    </td>
+                                    <td style="padding: 6px 12px; text-align: right; color: #059669; font-weight: 600;">
+                                        - Rs. {discount_amount:,.0f}
+                                    </td>
+                                </tr>
+                                ''' if discount_amount > 0 else ''}
                                 <tr>
                                     <td colspan="3" style="padding: 6px 12px; text-align: right; color: #6B4F3A;">
                                         Delivery Charges
